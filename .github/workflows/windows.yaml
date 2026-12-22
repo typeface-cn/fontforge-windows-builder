@@ -1,0 +1,305 @@
+# =============================================================================
+# 编译 Windows x64 版 FontForge（MSYS2 / MinGW-w64 UCRT64）
+#
+# 为什么这么写：
+#   * fontforge/fontforge 上游已经把 jtanx/fontforgebuilds 的 Windows 构建脚本
+#     并入仓库的 Packaging/win/（ffbuild.sh、make-portable-package.sh、Inno Setup
+#     脚本），上游自己的 CI（.github/workflows/main.yml 的 windows job）就是调
+#     这两支脚本，产物即官方 Windows 发布包。
+#   * jtanx/fontforgebuilds 是这套脚本的原始仓库，现已归档，逻辑与上游一致。
+#   所以本工作流不重复梳理依赖，而是驱动上游脚本，保证与官方包同源同构。
+#
+# 关于「最新版 Python」：
+#   FontForge 的 Windows 版自带一份 Python（发布包里的 ffpython.exe + lib/pythonX.Y）。
+#   该 Python 由 MSYS2 的 mingw-w64-ucrt-x86_64-python 提供，MSYS2 只维护最新稳定版；
+#   下面的 setup-msys2 用 update: true 做完整 pacman -Syu，拿到的就是当前最新。
+#   构建前会显式打印并校验版本（要求 >= 3.9），落后于 python.org 时给出告警。
+#
+# 产物：
+#   FontForge-mingw-w64-ucrt-x86_64-<commit>-ci.7z       便携版（解压即用）
+#   FontForge-mingw-w64-ucrt-x86_64-<commit>-ci-debugging-symbols.7z
+#   FontForge-<日期>-Windows-x64.exe                     Inno Setup 安装包
+# =============================================================================
+
+name: Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      fontforge_repo:
+        description: FontForge 源码仓库（owner/name）
+        required: false
+        default: fontforge/fontforge
+      fontforge_ref:
+        description: 分支 / 标签 / 提交
+        required: false
+        default: master
+      build_installer:
+        description: 额外交付 Inno Setup 安装包（.exe）
+        type: boolean
+        default: true
+      build_docs:
+        description: 同时构建 HTML 文档（更慢，且不进入发布包）
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+  # 每周跟踪一次上游 master，保持「最新版」可用；不需要可删掉这一段。
+  # 注意：仓库连续 60 天无活动时 GitHub 会自动暂停定时任务。
+  schedule:
+    - cron: "0 20 * * 0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-x64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: FontForge x64 (MSYS2/UCRT64)
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      # 跳过多余的 fontconfig 缓存重建，节省安装依赖的时间
+      MSYS2_FC_CACHE_SKIP: "true"
+      # 构建目录（依赖下载、中间目标、ReleasePackage 都在这里），放在仓库外
+      BUILD_DIR: ${{ github.workspace }}/ffbuild
+
+    steps:
+      # ---------------------------------------------------------------------
+      # 1. 取源码
+      #    ffbuild.sh --github-actions 强制从 $GITHUB_WORKSPACE/repo 取源码，
+      #    所以 checkout 路径必须是 repo；fetch-depth: 0 供打包脚本取版本信息。
+      # ---------------------------------------------------------------------
+      - name: 获取 FontForge 源码
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.fontforge_repo || 'fontforge/fontforge' }}
+          ref: ${{ inputs.fontforge_ref || 'master' }}
+          path: repo
+          fetch-depth: 0
+
+      # ---------------------------------------------------------------------
+      # 2. 按需裁剪文档构建
+      #    上游在 --github-actions 模式下写死 -DENABLE_DOCS=yes 且用 venv 装 Sphinx。
+      #    文档不进 Windows 发布包，默认关掉以省时间、少一个联网失败点；
+      #    想构建文档时把 build_docs 勾上（sed 不命中则自动回到上游默认行为）。
+      # ---------------------------------------------------------------------
+      - name: 按需关闭文档构建
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.build_docs }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          F=repo/Packaging/win/ffbuild.sh
+          before=$(grep -c 'DENABLE_DOCS=yes' "$F" || true)
+          sed -i 's/ -DENABLE_DOCS=yes -DSPHINX_USE_VENV=yes//' "$F"
+          after=$(grep -c 'DENABLE_DOCS=yes' "$F" || true)
+          echo "文档构建参数：命中 $before 处，剩余 $after 处"
+          if [ "$before" = "$after" ]; then
+            echo "::warning file=$F::未匹配到文档参数，将按上游默认（包含文档）构建"
+          fi
+
+      # ---------------------------------------------------------------------
+      # 3. MSYS2 UCRT64（x64 目标）
+      #    ffbuild.sh 只认 UCRT64 / CLANGARM64 两种 MSYSTEM，x64 走 UCRT64。
+      #    update: true 做完整升级，确保后面的 Python 等包都是最新版。
+      # ---------------------------------------------------------------------
+      - name: 安装 MSYS2 (UCRT64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: git
+
+      # ---------------------------------------------------------------------
+      # 4. 安装编译依赖
+      #    上游脚本会装：gcc / cmake / ninja / gettext / libiconv、
+      #    python + python-pip + python-setuptools、
+      #    gtk3 + gtkmm3（GUI 后端 GDK3）、freetype / harfbuzz / fontconfig、
+      #    libspiro / libuninameslist / woff2 / potrace 等。
+      #    先把依赖和编译拆成两步，失败时更容易定位。
+      # ---------------------------------------------------------------------
+      - name: 安装编译依赖
+        working-directory: repo/Packaging/win
+        shell: msys2 {0}
+        run: ./ffbuild.sh --github-actions --depsonly
+
+      # ---------------------------------------------------------------------
+      # 5. 确认 Python 版本（「最新版」的校验点）
+      # ---------------------------------------------------------------------
+      - name: 确认 Python 版本
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          PY="/$MSYSTEM/bin/python.exe"
+          test -f "$PY" || { echo "::error::MSYS2 中未找到 $PY"; exit 1; }
+
+          "$PY" - <<'PYEOF'
+          import platform, sys, sysconfig
+          print("Python    :", platform.python_version(), "|", platform.machine())
+          print("executable:", sys.executable)
+          print("include   :", sysconfig.get_path("include"))
+          if sys.version_info < (3, 9):
+              raise SystemExit("fontforge 要求 Python >= 3.9，当前版本过低")
+          PYEOF
+
+          # 与 python.org 最新稳定版对比：只提示，不阻断构建
+          "$PY" - <<'PYEOF' || true
+          try:
+              import json, platform, urllib.request
+              with urllib.request.urlopen("https://endoflife.date/api/python.json", timeout=20) as r:
+                  data = json.load(r)
+              def key(d):
+                  return [int(p) for p in d["cycle"].split(".") if p.isdigit()]
+              newest = max(data, key=key)
+              cur = ".".join(platform.python_version().split(".")[:2])
+              print(f"python.org 最新稳定版：{newest['cycle']}（{newest['latest']}）")
+              if cur != newest["cycle"]:
+                  print(f"::warning::MSYS2 提供的 Python 为 {platform.python_version()}，"
+                        f"尚未跟上 python.org 的 {newest['latest']}")
+          except Exception as exc:
+              print(f"跳过 python.org 版本对比：{exc}")
+          PYEOF
+
+          ENVF="$(cygpath -u "$GITHUB_ENV")"
+          echo "FF_PY_VERSION=$("$PY" -c 'import platform;print(platform.python_version())')" >> "$ENVF"
+          echo "FF_COMMIT=$(git -C repo rev-parse --short HEAD)" >> "$ENVF"
+
+      # ---------------------------------------------------------------------
+      # 6. 编译 + 跑测试 + 安装 + 组装 ReleasePackage
+      #    上游脚本在 --github-actions 模式下会：
+      #    cmake -GNinja -DCMAKE_INSTALL_PREFIX=<target> -DPython3_EXECUTABLE=<ucrt64 python>
+      #    → ninja → ninja check（ctest）→ ninja install → 收集 DLL/字体/语言包。
+      #    测试是质量门，失败即中止，避免产出残缺包。
+      # ---------------------------------------------------------------------
+      - name: 编译 FontForge
+        working-directory: repo/Packaging/win
+        shell: msys2 {0}
+        run: ./ffbuild.sh --github-actions
+
+      # ---------------------------------------------------------------------
+      # 7. 校验产物确实是 64 位、且用的是刚校验过的那份 Python
+      # ---------------------------------------------------------------------
+      - name: 校验产物架构
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          BUILD="$(cygpath -u "$BUILD_DIR")"
+          PKG="$BUILD/ReleasePackage"
+
+          objdump -f "$PKG/bin/fontforge.exe" | tee /tmp/ffobj.txt
+          grep -Eq 'pei-x86-64|i386:x86-64' /tmp/ffobj.txt \
+            || { echo "::error::fontforge.exe 不是 x86-64"; exit 1; }
+
+          echo "--- 发布包内的 Python ---"
+          ls "$PKG/bin" | grep -i 'libpython\|ffpython' || true
+          ls -d "$PKG"/lib/python3.* || true
+
+          echo "--- CMake 实际使用的 Python ---"
+          grep -m1 '^Python3_EXECUTABLE' repo/build/CMakeCache.txt || true
+
+      # ---------------------------------------------------------------------
+      # 8. 打包 7z
+      #    make-portable-package.sh 依赖 FFPATH 指向源码树（否则会去找
+      #    work/ucrt64/fontforge），并调用 7z 压缩 ReleasePackage 与调试符号。
+      # ---------------------------------------------------------------------
+      - name: 打包便携版 7z
+        working-directory: repo/Packaging/win
+        shell: msys2 {0}
+        env:
+          FFPATH: ${{ github.workspace }}/repo
+        run: ./make-portable-package.sh ci
+
+      # ---------------------------------------------------------------------
+      # 9. Inno Setup 安装包
+      #    windows-latest 自带 Inno Setup 6；显式按路径找，找不到就跳过而不是失败。
+      # ---------------------------------------------------------------------
+      - name: 生成安装包
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_installer }}
+        working-directory: repo/Packaging/win/setup
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          if [ ! -f "$ISCC" ]; then
+            if command -v iscc >/dev/null 2>&1; then
+              ISCC=iscc
+            else
+              echo "::warning::未找到 Inno Setup，跳过安装包生成"
+              exit 0
+            fi
+          fi
+          "$ISCC" -Qp fontforgesetup.iss \
+            -DMSYSTEM="$MSYSTEM" \
+            -DBUILD_DIR="$(cygpath -w "$BUILD_DIR")"
+
+      # ---------------------------------------------------------------------
+      # 10. 汇总产物 + 写 Job Summary
+      # ---------------------------------------------------------------------
+      - name: 汇总产物
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp repo/Packaging/win/*.7z dist/
+          cp repo/Packaging/win/setup/*.exe dist/ 2>/dev/null || true
+          ls -lh dist
+
+          {
+            echo "## FontForge Windows x64 构建完成"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| FontForge 提交 | \`${FF_COMMIT:-unknown}\`（\`${{ inputs.fontforge_ref || 'master' }}\`） |"
+            echo "| Python | ${FF_PY_VERSION:-unknown} |"
+            echo "| 目标平台 | x86_64-w64-mingw32 / UCRT64 |"
+            echo ""
+            echo "| 文件 | 大小 | SHA256 |"
+            echo "| --- | --- | --- |"
+            for f in dist/*; do
+              printf '| %s | %s | `%s` |\n' \
+                "$(basename "$f")" \
+                "$(du -h "$f" | cut -f1)" \
+                "$(sha256sum "$f" | cut -d' ' -f1)"
+            done
+          } >> "$(cygpath -u "$GITHUB_STEP_SUMMARY")"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: FontForge-Windows-x64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      # 失败时留下关键线索，省得只看日志猜
+      - name: 失败诊断信息
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: FontForge-Windows-x64-failure-logs
+          path: |
+            repo/build/CMakeCache.txt
+            repo/build/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # ---------------------------------------------------------------------
+      # 11. 打 tag 时（v*）自动发布到 Release
+      # ---------------------------------------------------------------------
+      - name: 发布到 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "$TAG" \
+                 --notes "FontForge Windows x64（MSYS2 UCRT64，Python ${FF_PY_VERSION:-latest}，提交 ${FF_COMMIT:-unknown}）"
+          gh release upload "$TAG" dist/* --clobber
