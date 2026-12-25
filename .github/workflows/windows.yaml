@@ -84,8 +84,9 @@ jobs:
 
       # ---------------------------------------------------------------------
       # 2. 按需裁剪文档构建
-      #    上游在 --github-actions 模式下写死 -DENABLE_DOCS=yes 且用 venv 装 Sphinx。
-      #    文档不进 Windows 发布包，默认关掉以省时间、少一个联网失败点；
+      #    上游在 --github-actions 模式下写死 -DENABLE_DOCS=yes -DSPHINX_USE_VENV=yes。
+      #    文档不进 Windows 发布包，默认显式改成 -DENABLE_DOCS=no：仅删掉参数是不够的，
+      #    CMake 里 ENABLE_DOCS 是 AUTO ON，只要环境里存在 Sphinx 仍会构建文档。
       #    想构建文档时把 build_docs 勾上（sed 不命中则自动回到上游默认行为）。
       # ---------------------------------------------------------------------
       - name: 按需关闭文档构建
@@ -94,13 +95,14 @@ jobs:
         run: |
           set -euo pipefail
           F=repo/Packaging/win/ffbuild.sh
-          before=$(grep -c 'DENABLE_DOCS=yes' "$F" || true)
-          sed -i 's/ -DENABLE_DOCS=yes -DSPHINX_USE_VENV=yes//' "$F"
-          after=$(grep -c 'DENABLE_DOCS=yes' "$F" || true)
+          before=$(grep -c 'DENABLE_DOCS=yes -DSPHINX_USE_VENV=yes' "$F" || true)
+          sed -i 's/-DENABLE_DOCS=yes -DSPHINX_USE_VENV=yes/-DENABLE_DOCS=no/' "$F"
+          after=$(grep -c 'DENABLE_DOCS=yes -DSPHINX_USE_VENV=yes' "$F" || true)
           echo "文档构建参数：命中 $before 处，剩余 $after 处"
           if [ "$before" = "$after" ]; then
             echo "::warning file=$F::未匹配到文档参数，将按上游默认（包含文档）构建"
           fi
+          grep -n 'EXTRA_CMAKE_OPTS=' "$F" | head -5 || true
 
       # ---------------------------------------------------------------------
       # 3. MSYS2 UCRT64（x64 目标）
@@ -134,8 +136,12 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          PY="/$MSYSTEM/bin/python.exe"
+          # MSYSTEM=UCRT64（大写），MSYS2 安装目录却是 /ucrt64（小写）；
+          # 不要依赖 Windows 文件系统大小写不敏感来凑出正确路径。
+          MINGVER="$(printf '%s' "$MSYSTEM" | tr '[:upper:]' '[:lower:]')"
+          PY="/$MINGVER/bin/python.exe"
           test -f "$PY" || { echo "::error::MSYS2 中未找到 $PY"; exit 1; }
+          echo "MSYSTEM=$MSYSTEM -> $PY"
 
           "$PY" - <<'PYEOF'
           import platform, sys, sysconfig
@@ -204,37 +210,61 @@ jobs:
       # ---------------------------------------------------------------------
       # 8. 打包 7z
       #    make-portable-package.sh 依赖 FFPATH 指向源码树（否则会去找
-      #    work/ucrt64/fontforge），并调用 7z 压缩 ReleasePackage 与调试符号。
+      #    work/ucrt64/fontforge），用 `git -C $FFPATH` 取版本哈希写进文件名。
+      #    FFPATH 必须是 MSYS2 能识别的形式：上游 CI 与 ffbuild.sh 都用
+      #    `cygpath -m`（D:/a/.../repo），直接把 github.workspace/repo 塞进 env
+      #    会得到 D:\a\...\repo，MSYS2 的 /usr/bin/git 无法 chdir 到反斜杠路径，
+      #    导致 version_hash 为空、产物名变成 ...--ci.7z。
       # ---------------------------------------------------------------------
       - name: 打包便携版 7z
         working-directory: repo/Packaging/win
         shell: msys2 {0}
-        env:
-          FFPATH: ${{ github.workspace }}/repo
-        run: ./make-portable-package.sh ci
+        run: |
+          set -euo pipefail
+          export FFPATH="$(cygpath -m "$GITHUB_WORKSPACE/repo")"
+          git -C "$FFPATH" rev-parse HEAD >/dev/null \
+            || { echo "::error::FFPATH 无法访问源码树: $FFPATH"; exit 1; }
+          ./make-portable-package.sh ci
+          # 版本哈希为空时文件名会出现连续的 "--"，视为打包失败而不是静默交付
+          shopt -s nullglob
+          for f in *.7z; do
+            case "$f" in
+              *--ci.7z|*--ci-debugging-symbols.7z)
+                echo "::error::产物名缺少版本哈希：$f（FFPATH=$FFPATH）"; exit 1 ;;
+            esac
+          done
 
       # ---------------------------------------------------------------------
       # 9. Inno Setup 安装包
-      #    windows-latest 自带 Inno Setup 6；显式按路径找，找不到就跳过而不是失败。
+      #    与上游 CI 一致用默认 shell（PowerShell）+ PATH 里的 iscc：
+      #    在 msys2 shell 里调 ISCC.exe 时，-DBUILD_DIR=D:\... 这类参数会被
+      #    MSYS2 的 POSIX→Windows 参数转换改写，且 iscc 未必在 MSYS2 的 PATH 中。
+      #    BUILD_DIR（job 级 env）已是 Windows 路径，只需规范化混合分隔符。
       # ---------------------------------------------------------------------
       - name: 生成安装包
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_installer }}
         working-directory: repo/Packaging/win/setup
-        shell: msys2 {0}
+        shell: pwsh
         run: |
-          set -euo pipefail
-          ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
-          if [ ! -f "$ISCC" ]; then
-            if command -v iscc >/dev/null 2>&1; then
-              ISCC=iscc
-            else
-              echo "::warning::未找到 Inno Setup，跳过安装包生成"
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $candidate = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+            if (Test-Path -LiteralPath $candidate) {
+              $iscc = $candidate
+            } else {
+              Write-Host '::warning::未找到 Inno Setup，跳过安装包生成'
+              Add-Content -LiteralPath $env:GITHUB_ENV -Value 'FF_INSTALLER_SKIPPED=1'
               exit 0
-            fi
-          fi
-          "$ISCC" -Qp fontforgesetup.iss \
-            -DMSYSTEM="$MSYSTEM" \
-            -DBUILD_DIR="$(cygpath -w "$BUILD_DIR")"
+            }
+          }
+          Write-Host "ISCC: $iscc"
+          $buildDir = [System.IO.Path]::GetFullPath($env:BUILD_DIR)
+          Write-Host "BUILD_DIR: $buildDir"
+          & $iscc -Qp fontforgesetup.iss -DMSYSTEM=UCRT64 "-DBUILD_DIR=$buildDir"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 失败，退出码 $LASTEXITCODE" }
+          $exe = @(Get-ChildItem -Filter 'FontForge-*-Windows-*.exe')
+          if ($exe.Count -eq 0) { throw 'ISCC 未生成安装包（检查 OutputDir 与 BUILD_DIR）' }
+          $exe | ForEach-Object { Write-Host "生成安装包：$($_.Name)" }
 
       # ---------------------------------------------------------------------
       # 10. 汇总产物 + 写 Job Summary
@@ -243,11 +273,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
           mkdir -p dist
           cp repo/Packaging/win/*.7z dist/
-          cp repo/Packaging/win/setup/*.exe dist/ 2>/dev/null || true
+          if compgen -G 'repo/Packaging/win/setup/*.exe' >/dev/null; then
+            cp repo/Packaging/win/setup/*.exe dist/
+          fi
           ls -lh dist
 
+          SUMMARY="$(cygpath -u "$GITHUB_STEP_SUMMARY")"
           {
             echo "## FontForge Windows x64 构建完成"
             echo ""
@@ -260,12 +294,24 @@ jobs:
             echo "| 文件 | 大小 | SHA256 |"
             echo "| --- | --- | --- |"
             for f in dist/*; do
-              printf '| %s | %s | `%s` |\n' \
+              printf '| %s | %s | %s |\n' \
                 "$(basename "$f")" \
                 "$(du -h "$f" | cut -f1)" \
-                "$(sha256sum "$f" | cut -d' ' -f1)"
+                "\`$(sha256sum "$f" | cut -d' ' -f1)\`"
             done
-          } >> "$(cygpath -u "$GITHUB_STEP_SUMMARY")"
+          } >> "$SUMMARY"
+
+          # 默认要求交付 .exe：ISCC 明确跳过时给出可见告警，否则静默丢产物视为失败
+          WANT_INSTALLER="${{ github.event_name != 'workflow_dispatch' || inputs.build_installer }}"
+          if [ "$WANT_INSTALLER" = "true" ] && ! compgen -G 'dist/*.exe' >/dev/null; then
+            if [ "${FF_INSTALLER_SKIPPED:-0}" = "1" ]; then
+              echo '::warning::未找到 Inno Setup，本次未生成 .exe 安装包'
+              echo '> ⚠️ 本次未生成 .exe 安装包（Inno Setup 不可用）' >> "$SUMMARY"
+            else
+              echo '::error::应当生成安装包，但 dist 中没有 .exe'
+              exit 1
+            fi
+          fi
 
       - name: 上传产物
         uses: actions/upload-artifact@v7
